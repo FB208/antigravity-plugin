@@ -1,279 +1,152 @@
-// Antigravity CDP 注入插件：
-// - Ctrl+Left / Ctrl+Right：循环切换当前模型的思考强度（不切模型）
-// - Ctrl+Up / Ctrl+Down：按菜单顺序上下循环切换模型（尽量保持当前思考强度）
+// Antigravity CDP 注入守护进程：
+// - 自动发现并向 Antigravity 渲染进程注入 injected-plugin.js（快捷键切换、热缓存自动压缩、右键关注、右侧独占插件栏）
+// - 通过 CDP Runtime.addBinding 将插件配置与关注列表持久化到 ~/.gemini/antigravity/agy-plugin-data.json
+// - 支持 --launch 模式：拉起带 --remote-debugging-port=9222 的 Antigravity，单实例互斥，软件退出后自动结束
 
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const INJECTED_SCRIPT = fs.readFileSync(path.join(__dirname, 'injected-plugin.js'), 'utf8');
 
 const CDP_PORT = 9222;
 const CDP_URL = `http://127.0.0.1:${CDP_PORT}/json`;
 const LOCK_PORT = 19222;
 const POLL_INTERVAL_MS = 2000;
+const BINDING_NAME = '__agyPersistPluginData';
 const LAUNCH_MODE = process.argv.includes('--launch');
-const ANTIGRAVITY_EXE = path.join(
-  process.env.LOCALAPPDATA,
-  'Programs',
-  'antigravity',
-  'Antigravity.exe'
-);
+const DATA_FILE = path.join(os.homedir(), '.gemini', 'antigravity', 'agy-plugin-data.json');
 
-// 注入到 Antigravity 渲染进程的脚本（支持热更新替换旧监听器）
-const INJECTED_SCRIPT = `(() => {
-  if (typeof window.__agySwitcherCleanup === 'function') {
-    window.__agySwitcherCleanup();
-  }
-
-  // 找到当前激活对话窗格对应的模型选择按钮
-  function findActiveModelButton() {
-    const selector = 'button[data-testid="model-selector-trigger"]';
-    let el = document.activeElement;
-    while (el && el !== document.body) {
-      const btn = el.querySelector && el.querySelector(selector);
-      if (btn) return btn;
-      el = el.parentElement;
-    }
-    return document.querySelector(selector);
-  }
-
-  // 沿 React Fiber 向上查找模型选择器上下文
-  function findModelContext(btn) {
-    const fiberKey = Object.keys(btn).find((k) => k.startsWith('__reactFiber'));
-    if (!fiberKey) return null;
-    let cur = btn[fiberKey];
-    while (cur) {
-      const val = cur.memoizedProps && cur.memoizedProps.value;
-      if (val && val.selectedModel && typeof val.setSelectedModel === 'function' && val.effortIndex instanceof Map) {
-        return val;
-      }
-      cur = cur.return;
-    }
-    return null;
-  }
-
-  // 在 effortIndex 中定位指定 model value 所属的家族与当前思考强度
-  function findEffortEntry(effortIndex, modelValue) {
-    for (const [family, effortMap] of effortIndex.entries()) {
-      if (!(effortMap instanceof Map)) continue;
-      for (const [effortKey, opt] of effortMap.entries()) {
-        if (opt && opt.value === modelValue) {
-          return { family, effortKey, effortMap };
-        }
-      }
-    }
-    return null;
-  }
-
-  const COMMIT_DELAY_MS = 1000;
-  let lastEffortKey = null;
-  let pendingState = null;
-  let commitTimer = null;
-
-  // 获取当前基准模型（防抖等待期间优先取上次预览的目标模型，保证连按连续递进）
-  function getEffectiveCurrent(btn, ctx) {
-    if (pendingState && pendingState.btn === btn && pendingState.target) {
-      return pendingState.target;
-    }
-    return ctx.selectedModel;
-  }
-
-  // 在按钮 DOM 上 0ms 实时预览目标模型图标、名称与思考强度（不增删节点，保持 React DOM 兼容）
-  function previewOnButton(btn, target) {
-    const raw = String(target.label || '');
-    const m = raw.match(/^(.*?)\\s*\\(([^)]+)\\)\\s*$/);
-    const baseName = m ? m[1] : raw;
-    const effortRaw = m ? m[2] : '';
-    const effortText = effortRaw === 'XHigh' ? 'Extra High' : effortRaw;
-    const fullDisplay = effortText ? baseName + ' ' + effortText : baseName;
-
-    const img = btn.querySelector('img[data-testid="model-selector-icon"]');
-    if (img && target.iconDetails && target.iconDetails.uri) {
-      img.src = target.iconDetails.uri;
-    }
-
-    const labelSpan = btn.querySelector('[data-testid="model-selector-trigger-label"]');
-    if (labelSpan && labelSpan.firstChild && labelSpan.firstChild.nodeType === 3) {
-      labelSpan.firstChild.nodeValue = baseName;
-      const effortSpan = labelSpan.querySelector('span');
-      if (effortSpan && effortSpan.firstChild && effortSpan.firstChild.nodeType === 3) {
-        effortSpan.firstChild.nodeValue = effortText ? ' ' + effortText : '';
-      }
-    }
-
-    btn.setAttribute('data-model-label', fullDisplay);
-  }
-
-  // 立即将暂存的目标模型真正提交给 React 状态与后台（单次落盘）
-  function flushPending() {
-    if (!pendingState) return;
-    if (commitTimer) {
-      clearTimeout(commitTimer);
-      commitTimer = null;
-    }
-    const { btn, target } = pendingState;
-    pendingState = null;
-    if (!btn.isConnected) return;
-    const ctx = findModelContext(btn);
-    if (ctx && ctx.selectedModel.value !== target.value) {
-      ctx.setSelectedModel(target);
-      console.log('[AgySwitcher][Committed]', target.label);
-    }
-  }
-
-  // 更新按钮实时预览并重置 1s 防抖提交定时器
-  function scheduleCommit(btn, target) {
-    if (pendingState && pendingState.btn !== btn) {
-      flushPending();
-    }
-    pendingState = { btn, target };
-    previewOnButton(btn, target);
-    if (commitTimer) clearTimeout(commitTimer);
-    commitTimer = setTimeout(flushPending, COMMIT_DELAY_MS);
-  }
-
-  // 循环切换当前模型的思考强度（delta: +1 往高档切，-1 往低档切；不切换模型）
-  function cycleThinkingEffort(delta = 1) {
-    const btn = findActiveModelButton();
-    if (!btn) return null;
-    const ctx = findModelContext(btn);
-    if (!ctx) return null;
-
-    const current = getEffectiveCurrent(btn, ctx);
-    const entry = findEffortEntry(ctx.effortIndex, current.value);
-    if (!entry) return null;
-
-    const entries = Array.from(entry.effortMap.entries()).filter(([, opt]) => opt && !opt.disabled);
-    const idx = entries.findIndex(([, opt]) => opt.value === current.value);
-    if (idx === -1 || entries.length <= 1) return null;
-
-    const [nextKey, next] = entries[(idx + delta + entries.length) % entries.length];
-    lastEffortKey = nextKey;
-    scheduleCommit(btn, next);
-    return { from: current.label, to: next.label };
-  }
-
-  // 按菜单顺序上下循环切换常规模型（排除 Orchestrator，delta: +1 下一个，-1 上一个），并尽量保留当前思考强度档位
-  function cycleModel(delta = 1) {
-    const btn = findActiveModelButton();
-    if (!btn) return null;
-    const ctx = findModelContext(btn);
-    if (!ctx || !Array.isArray(ctx.groups)) return null;
-
-    const isOrchestrator = (opt) =>
-      String(opt.label || '').startsWith('Orchestrator') ||
-      String(opt.modelId || '').includes('orchestrator');
-
-    const models = ctx.groups
-      .flatMap((g) => (Array.isArray(g.options) ? g.options : []))
-      .filter((opt) => opt && !opt.disabled && !isOrchestrator(opt));
-    if (models.length <= 1) return null;
-
-    const current = getEffectiveCurrent(btn, ctx);
-    const currentEntry = findEffortEntry(ctx.effortIndex, current.value);
-    if (currentEntry) lastEffortKey = currentEntry.effortKey;
-
-    const idx = models.findIndex((opt) => {
-      if (opt.value === current.value) return true;
-      if (currentEntry) {
-        const optEntry = findEffortEntry(ctx.effortIndex, opt.value);
-        if (optEntry && optEntry.family === currentEntry.family) return true;
-      }
-      return false;
-    });
-
-    const baseIdx = idx === -1 ? (delta > 0 ? -1 : 0) : idx;
-    const nextRep = models[(baseIdx + delta + models.length) % models.length];
-    let target = nextRep;
-
-    // 切到目标模型时尽量保持原来的思考强度；若无该档位（如 XHigh -> High）则就近降级
-    const desiredEffort = currentEntry ? currentEntry.effortKey : lastEffortKey;
-    if (desiredEffort) {
-      const nextEntry = findEffortEntry(ctx.effortIndex, nextRep.value);
-      if (nextEntry) {
-        const fallbackOrder = ['xhigh', 'high', 'medium', 'low'];
-        const start = fallbackOrder.indexOf(desiredEffort);
-        const candidates = start !== -1 ? fallbackOrder.slice(start) : [desiredEffort];
-        for (const key of candidates) {
-          const matched = nextEntry.effortMap.get(key);
-          if (matched && !matched.disabled) {
-            target = matched;
-            break;
-          }
-        }
-      }
-    }
-
-    scheduleCommit(btn, target);
-    return { from: current.label, to: target.label };
-  }
-
-  function onKeyDown(e) {
-    if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
-      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        const res = cycleThinkingEffort(e.key === 'ArrowRight' ? 1 : -1);
-        if (res) console.log('[AgySwitcher][Preview][Effort]', res.from, '->', res.to);
-        return;
-      }
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        const res = cycleModel(e.key === 'ArrowDown' ? 1 : -1);
-        if (res) console.log('[AgySwitcher][Preview][Model]', res.from, '->', res.to);
-        return;
-      }
-    }
-    // 1s 防抖期间若按下回车/打字等其他非纯修饰键，立即同步提交模型再放行事件
-    if (pendingState && !['Control', 'Shift', 'Alt', 'Meta'].includes(e.key)) {
-      flushPending();
-    }
-  }
-
-  window.addEventListener('keydown', onKeyDown, true);
-  window.addEventListener('pointerdown', flushPending, true);
-  window.__agyCycleThinkingEffort = cycleThinkingEffort;
-  window.__agyCycleModel = cycleModel;
-  window.__agyFlushPending = flushPending;
-  window.__agyEffortSwitcherInstalled = true;
-  window.__agySwitcherCleanup = () => {
-    flushPending();
-    window.removeEventListener('keydown', onKeyDown, true);
-    window.removeEventListener('pointerdown', flushPending, true);
-  };
-
-  return 'installed-v4';
-})();`;
+const DEFAULT_DATA = {
+  hotkeysEnabled: true,
+  autoCompactEnabled: true,
+  thresholdPercent: 50,
+  idleTriggerSeconds: 270,
+  sidebarOpen: false,
+  sidebarWidth: 300,
+  watchedIds: [],
+};
 
 const attachedTargets = new Map();
 let hasConnected = false;
 let missedPolls = 0;
 
-/** 通过 CDP WebSocket 向指定页面注入快捷键脚本并监听断连。 */
+/** 规范化插件配置对象，确保各字段类型与取值范围合法。 */
+function normalizePluginData(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const threshold = Number(src.thresholdPercent);
+  const idleSec = Number(src.idleTriggerSeconds);
+  const width = Number(src.sidebarWidth);
+  const watched = Array.isArray(src.watchedIds)
+    ? Array.from(new Set(src.watchedIds.filter((id) => typeof id === 'string' && id.length > 0)))
+    : DEFAULT_DATA.watchedIds;
+
+  return {
+    hotkeysEnabled: typeof src.hotkeysEnabled === 'boolean' ? src.hotkeysEnabled : DEFAULT_DATA.hotkeysEnabled,
+    autoCompactEnabled:
+      typeof src.autoCompactEnabled === 'boolean' ? src.autoCompactEnabled : DEFAULT_DATA.autoCompactEnabled,
+    thresholdPercent: Number.isFinite(threshold) && threshold >= 10 && threshold <= 95 ? threshold : DEFAULT_DATA.thresholdPercent,
+    idleTriggerSeconds: Number.isFinite(idleSec) && idleSec >= 30 && idleSec <= 295 ? idleSec : DEFAULT_DATA.idleTriggerSeconds,
+    sidebarOpen: typeof src.sidebarOpen === 'boolean' ? src.sidebarOpen : DEFAULT_DATA.sidebarOpen,
+    sidebarWidth: Number.isFinite(width) && width >= 240 && width <= 520 ? Math.round(width) : DEFAULT_DATA.sidebarWidth,
+    watchedIds: watched,
+  };
+}
+
+/** 从本地 JSON 文件加载插件持久化数据。 */
+function loadPluginData() {
+  if (!fs.existsSync(DATA_FILE)) {
+    return { ...DEFAULT_DATA, watchedIds: [] };
+  }
+  const text = fs.readFileSync(DATA_FILE, 'utf8');
+  return normalizePluginData(JSON.parse(text));
+}
+
+let currentData = loadPluginData();
+
+/** 生成供页面加载前预置初始配置的脚本片段。 */
+function buildInitDataScript(data) {
+  return `window.__agyInitialPluginData = ${JSON.stringify(data)};`;
+}
+
+/** 将最新插件数据写入本地 JSON，并更新所有已连接页面的预置脚本与实时状态。 */
+function persistAndSyncData(payloadStr, sourceTargetId) {
+  const nextData = normalizePluginData(JSON.parse(payloadStr));
+  currentData = nextData;
+  fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
+  fs.writeFileSync(DATA_FILE, JSON.stringify(currentData, null, 2), 'utf8');
+
+  const initScript = buildInitDataScript(currentData);
+  const syncExpr = `window.__agyApplyPluginData && window.__agyApplyPluginData(${JSON.stringify(currentData)});`;
+
+  for (const [targetId, conn] of attachedTargets.entries()) {
+    if (conn.ws.readyState !== WebSocket.OPEN) continue;
+    conn.refreshInitDataScript(initScript);
+    if (targetId !== sourceTargetId) {
+      conn.send('Runtime.evaluate', { expression: syncExpr });
+    }
+  }
+}
+
+/** 通过 CDP WebSocket 向指定页面注册持久化绑定、注入插件脚本并监听断连。 */
 function attachTarget(target) {
   const ws = new WebSocket(target.webSocketDebuggerUrl);
-  attachedTargets.set(target.id, ws);
-
   let nextId = 1;
-  const send = (method, params = {}) => {
+  let dataScriptId = null;
+  const pendingCallbacks = new Map();
+
+  const send = (method, params = {}, onResult) => {
     const id = nextId++;
+    if (onResult) pendingCallbacks.set(id, onResult);
     ws.send(JSON.stringify({ id, method, params }));
     return id;
   };
 
+  /** 刷新页面重载时生效的初始数据预置脚本。 */
+  const refreshInitDataScript = (initScript) => {
+    if (dataScriptId) {
+      send('Page.removeScriptToEvaluateOnNewDocument', { identifier: dataScriptId });
+      dataScriptId = null;
+    }
+    send('Page.addScriptToEvaluateOnNewDocument', { source: initScript }, (result) => {
+      if (result?.identifier) dataScriptId = result.identifier;
+    });
+  };
+
+  const conn = { ws, send, refreshInitDataScript };
+  attachedTargets.set(target.id, conn);
+
   ws.addEventListener('open', () => {
     send('Page.enable');
+    send('Runtime.enable');
+    send('Runtime.addBinding', { name: BINDING_NAME });
+
+    const initScript = buildInitDataScript(currentData);
+    refreshInitDataScript(initScript);
     send('Page.addScriptToEvaluateOnNewDocument', { source: INJECTED_SCRIPT });
-    const evalId = send('Runtime.evaluate', { expression: INJECTED_SCRIPT, returnByValue: true });
-    ws.addEventListener('message', (event) => {
-      const msg = JSON.parse(event.data);
-      if (msg.id === evalId) {
-        const status = msg.result?.result?.value;
-        console.log(`[已连接] ${target.title} (${status})`);
-      }
+
+    const fullEval = `${initScript}\n${INJECTED_SCRIPT}`;
+    send('Runtime.evaluate', { expression: fullEval, returnByValue: true }, (result) => {
+      const status = result?.result?.value;
+      console.log(`[已连接] ${target.title} (${status})`);
     });
+  });
+
+  ws.addEventListener('message', (event) => {
+    const msg = JSON.parse(event.data);
+    if (msg.id && pendingCallbacks.has(msg.id)) {
+      const cb = pendingCallbacks.get(msg.id);
+      pendingCallbacks.delete(msg.id);
+      cb(msg.result);
+      return;
+    }
+    if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === BINDING_NAME) {
+      persistAndSyncData(msg.params.payload, target.id);
+    }
   });
 
   ws.addEventListener('close', () => {
@@ -314,12 +187,33 @@ async function scanAndAttach(lockServer) {
   }
 }
 
-/** 以独立进程方式带调试端口启动 Antigravity。 */
+/** 按当前操作系统以独立进程方式带调试端口启动 Antigravity。 */
 function launchAntigravity() {
-  const child = spawn(ANTIGRAVITY_EXE, [`--remote-debugging-port=${CDP_PORT}`], {
-    detached: true,
-    stdio: 'ignore',
-  });
+  const debugArg = `--remote-debugging-port=${CDP_PORT}`;
+  let child;
+
+  if (process.platform === 'win32') {
+    const exePath = path.join(
+      process.env.LOCALAPPDATA,
+      'Programs',
+      'antigravity',
+      'Antigravity.exe'
+    );
+    child = spawn(exePath, [debugArg], { detached: true, stdio: 'ignore' });
+  } else if (process.platform === 'darwin') {
+    const appCandidates = [
+      '/Applications/Antigravity.app',
+      path.join(os.homedir(), 'Applications', 'Antigravity.app'),
+    ];
+    const appTarget = appCandidates.find((p) => fs.existsSync(p)) || 'Antigravity';
+    child = spawn('open', ['-a', appTarget, '--args', debugArg], {
+      detached: true,
+      stdio: 'ignore',
+    });
+  } else {
+    child = spawn('antigravity', [debugArg], { detached: true, stdio: 'ignore' });
+  }
+
   child.unref();
 }
 
@@ -339,7 +233,7 @@ function main() {
 
   lockServer.listen(LOCK_PORT, '127.0.0.1', () => {
     console.log(
-      `Antigravity 快捷键插件已启动（监听 127.0.0.1:${CDP_PORT}）：Ctrl+左右切思考强度，Ctrl+上下切模型`
+      `Antigravity 插件守护已启动（监听 127.0.0.1:${CDP_PORT}，数据文件：${DATA_FILE}）`
     );
     scanAndAttach(lockServer);
     setInterval(() => scanAndAttach(lockServer), POLL_INTERVAL_MS);
