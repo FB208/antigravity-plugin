@@ -477,7 +477,7 @@
     }
   }
 
-  /** 汇总监控列表：已关注对话置顶常驻，未关注的 5 分钟热缓存内活跃对话排在下方。 */
+  /** 汇总监控列表：已关注对话置顶常驻，未关注的本次会话观测对话排在下方（不因超时清理，仅在归档/删除或重启后移除）。 */
   function collectMonitoredConversations() {
     const { store, stateMgr } = findCoreServices();
     const summaries = store?.getState?.()?.trajectorySummaries?.summaries || {};
@@ -505,10 +505,29 @@
       const usage = trackedUsage.get(cid);
       const loaded = loadedStates.get(cid);
       const lastModSec = Number(sum?.lastModifiedTime?.seconds || 0);
+      const lastViewSec = Number(sum?.annotations?.lastUserViewTime?.seconds || 0);
       const idleSec = lastModSec > 0 ? Math.max(0, nowSec - lastModSec) : Infinity;
       const isIdle = sum ? !sum.notFullyIdle && (loaded ? loaded.fullyIdle !== false : true) : true;
       const stepCount = Number(sum?.stepCount || 0);
       const alreadyCompacted = compactedAtStep.get(cid) === stepCount || Boolean(usage?.afterCompact);
+
+      const status = Number(sum?.status || 0);
+      const isWaiting =
+        (Array.isArray(sum?.waitingSteps) && sum.waitingSteps.length > 0) ||
+        Number(sum?.openCardCount || 0) > 0;
+      const isRunning =
+        status === 2 || status === 3 || status === 4 || Boolean(sum?.hasRunningSubagents);
+      const isUnreadDone =
+        !isWaiting &&
+        !isRunning &&
+        (Boolean(sum?.annotations?.markedAsUnread) || (lastModSec > 0 && lastModSec > lastViewSec));
+      const runPhase = isWaiting
+        ? 'waiting'
+        : isRunning
+          ? 'running'
+          : isUnreadDone
+            ? 'done_unread'
+            : 'idle';
 
       return {
         cid,
@@ -519,12 +538,14 @@
         percent: usage ? usage.percent : null,
         idleSec,
         isIdle,
+        runPhase,
         stepCount,
         alreadyCompacted,
         isCompacting: compactingIds.has(cid),
       };
     };
 
+    const summariesReady = Object.keys(summaries).length > 0;
     const watchedSet = new Set(pluginData.watchedIds);
     const watchedList = pluginData.watchedIds.map((cid) => buildItem(cid, true));
 
@@ -532,27 +553,24 @@
     for (const cid of trackedUsage.keys()) {
       if (watchedSet.has(cid)) continue;
       const sum = summaries[cid];
-      if (!sum || sum.annotations?.archived) {
+      if (summariesReady && (!sum || sum.annotations?.archived)) {
         trackedUsage.delete(cid);
         continue;
       }
-      const item = buildItem(cid, false);
-      if (item.idleSec > 600 && !loadedStates.has(cid)) {
-        trackedUsage.delete(cid);
-        continue;
-      }
-      activeList.push(item);
+      if (!sum) continue;
+      activeList.push(buildItem(cid, false));
     }
 
     activeList.sort((a, b) => a.idleSec - b.idleSec);
     return { watchedList, activeList, all: [...watchedList, ...activeList] };
   }
 
-  /** 定时巡检监控对话：未归档、上下文超阈值、空闲满阈值且在 5 分钟热缓存内则自动压缩。 */
+  /** 定时巡检监控对话：更新标题栏状态指示点，并对热缓存内达阈值对话自动压缩。 */
   function runMonitorTick() {
     mountTriggerButton();
     mountSidebar();
     const { all } = collectMonitoredConversations();
+    updateTriggerStatusIndicator(all);
 
     if (pluginData.autoCompactEnabled) {
       for (const item of all) {
@@ -738,8 +756,27 @@
     '#agy-plugin-resize-handle[data-dragging="true"] {',
     '  background: var(--ring, rgba(59,130,246,0.45));',
     '}',
+    '@keyframes agy-spin {',
+    '  to { transform: rotate(360deg); }',
+    '}',
+    '@keyframes agy-pulse {',
+    '  0%, 100% { opacity: 1; transform: scale(1); }',
+    '  50% { opacity: 0.45; transform: scale(0.85); }',
+    '}',
     '#agy-plugin-trigger[data-active="true"] {',
     '  background: var(--accent, rgba(128,128,128,0.16));',
+    '}',
+    '#agy-plugin-status-dot[data-phase="waiting"] {',
+    '  background: #ef4444 !important;',
+    '  animation: agy-pulse 1.2s ease-in-out infinite;',
+    '}',
+    '#agy-plugin-status-dot[data-phase="done_unread"] {',
+    '  background: #f59e0b !important;',
+    '  animation: agy-pulse 1.8s ease-in-out infinite;',
+    '}',
+    '#agy-plugin-status-dot[data-phase="running"] {',
+    '  background: #3b82f6 !important;',
+    '  animation: agy-pulse 1.5s ease-in-out infinite;',
     '}',
     '.agy-plugin-conv-row {',
     '  display: flex;',
@@ -750,13 +787,81 @@
     '  border-radius: 6px;',
     '  background: var(--secondary, rgba(128,128,128,0.08));',
     '  border: 1px solid transparent;',
+    '  border-left: 3px solid transparent;',
     '  transition: background 0.12s ease, border-color 0.12s ease;',
     '}',
     '.agy-plugin-conv-row:hover {',
     '  background: var(--accent, rgba(128,128,128,0.16));',
     '}',
+    '.agy-plugin-conv-row[data-phase="running"] {',
+    '  background: rgba(59, 130, 246, 0.11);',
+    '  border-color: rgba(59, 130, 246, 0.28);',
+    '  border-left-color: #3b82f6;',
+    '}',
+    '.agy-plugin-conv-row[data-phase="running"]:hover {',
+    '  background: rgba(59, 130, 246, 0.17);',
+    '}',
+    '.agy-plugin-conv-row[data-phase="done_unread"] {',
+    '  background: rgba(245, 158, 11, 0.13);',
+    '  border-color: rgba(245, 158, 11, 0.35);',
+    '  border-left-color: #f59e0b;',
+    '}',
+    '.agy-plugin-conv-row[data-phase="done_unread"]:hover {',
+    '  background: rgba(245, 158, 11, 0.2);',
+    '}',
+    '.agy-plugin-conv-row[data-phase="waiting"] {',
+    '  background: rgba(239, 68, 68, 0.13);',
+    '  border-color: rgba(239, 68, 68, 0.38);',
+    '  border-left-color: #ef4444;',
+    '}',
+    '.agy-plugin-conv-row[data-phase="waiting"]:hover {',
+    '  background: rgba(239, 68, 68, 0.2);',
+    '}',
     '.agy-plugin-conv-row[data-current="true"] {',
-    '  border-color: var(--ring, rgba(59,130,246,0.55));',
+    '  box-shadow: inset 0 0 0 1.5px var(--ring, rgba(59,130,246,0.65));',
+    '}',
+    '.agy-phase-spinner {',
+    '  width: 10px;',
+    '  height: 10px;',
+    '  border-radius: 50%;',
+    '  border: 1.8px solid rgba(59, 130, 246, 0.28);',
+    '  border-top-color: #3b82f6;',
+    '  animation: agy-spin 0.8s linear infinite;',
+    '  flex-shrink: 0;',
+    '}',
+    '.agy-phase-dot {',
+    '  width: 7px;',
+    '  height: 7px;',
+    '  border-radius: 50%;',
+    '  flex-shrink: 0;',
+    '}',
+    '.agy-phase-dot[data-phase="waiting"] {',
+    '  background: #ef4444;',
+    '  animation: agy-pulse 1.2s ease-in-out infinite;',
+    '}',
+    '.agy-phase-dot[data-phase="done_unread"] {',
+    '  background: #f59e0b;',
+    '}',
+    '.agy-phase-badge {',
+    '  display: inline-flex;',
+    '  align-items: center;',
+    '  padding: 0 5px;',
+    '  border-radius: 4px;',
+    '  font-size: 10px;',
+    '  font-weight: 600;',
+    '  line-height: 16px;',
+    '}',
+    '.agy-phase-badge[data-phase="running"] {',
+    '  background: rgba(59, 130, 246, 0.18);',
+    '  color: #3b82f6;',
+    '}',
+    '.agy-phase-badge[data-phase="done_unread"] {',
+    '  background: rgba(245, 158, 11, 0.2);',
+    '  color: #d97706;',
+    '}',
+    '.agy-phase-badge[data-phase="waiting"] {',
+    '  background: rgba(239, 68, 68, 0.2);',
+    '  color: #ef4444;',
     '}',
   ].join('\n');
   document.head.appendChild(styleEl);
@@ -775,8 +880,39 @@
     '<line x1="4" y1="12" x2="6" y2="12"/><line x1="10" y1="12" x2="20" y2="12"/><circle cx="8" cy="12" r="2"/>' +
     '<line x1="4" y1="18" x2="14" y2="18"/><line x1="18" y1="18" x2="20" y2="18"/><circle cx="16" cy="18" r="2"/>' +
     '</svg>' +
-    '<span style="position:absolute;top:0;right:0;width:5px;height:5px;border-radius:50%;background:#22c55e;box-shadow:0 0 0 1.5px var(--shell-canvas, var(--background, #fff));"></span>' +
+    '<span id="agy-plugin-status-dot" data-phase="idle" style="position:absolute;top:0;right:0;width:5px;height:5px;border-radius:50%;background:#22c55e;box-shadow:0 0 0 1.5px var(--shell-canvas, var(--background, #fff));"></span>' +
     '</span>';
+
+  const statusDot = triggerBtn.querySelector('#agy-plugin-status-dot');
+
+  /** 根据监控对话的运行/待处理状态同步标题栏插件图标右上角指示点与悬浮提示。 */
+  function updateTriggerStatusIndicator(items) {
+    let waitingCount = 0;
+    let unreadDoneCount = 0;
+    let runningCount = 0;
+
+    for (const item of items) {
+      if (item.runPhase === 'waiting') waitingCount += 1;
+      else if (item.runPhase === 'done_unread') unreadDoneCount += 1;
+      else if (item.runPhase === 'running') runningCount += 1;
+    }
+
+    const phase =
+      waitingCount > 0
+        ? 'waiting'
+        : unreadDoneCount > 0
+          ? 'done_unread'
+          : runningCount > 0
+            ? 'running'
+            : 'idle';
+
+    statusDot.setAttribute('data-phase', phase);
+    const parts = [];
+    if (waitingCount > 0) parts.push(`${waitingCount} 个待确认`);
+    if (unreadDoneCount > 0) parts.push(`${unreadDoneCount} 个待处理`);
+    if (runningCount > 0) parts.push(`${runningCount} 个运行中`);
+    triggerBtn.title = parts.length > 0 ? `Antigravity 插件 · ${parts.join('，')}` : 'Antigravity 插件';
+  }
 
   /** 将插件入口按钮挂载到原生标题栏工具按钮组内。 */
   function mountTriggerButton() {
@@ -918,41 +1054,83 @@
     configContainer.appendChild(cfgBox);
   }
 
-  /** 创建单条监控对话卡片节点（点击左侧区域可直接切换到对应对话）。 */
+  /** 创建单条监控对话卡片节点（含运行中/待处理强视觉标识，点击左侧可切换对话）。 */
   function createConversationRow(item, currentCid) {
     const row = document.createElement('div');
     row.className = 'agy-plugin-conv-row';
+    row.setAttribute('data-phase', item.runPhase);
     if (item.cid === currentCid) {
       row.setAttribute('data-current', 'true');
     }
 
     const left = document.createElement('div');
-    left.style.cssText = 'min-width:0;flex:1;display:flex;flex-direction:column;gap:2px;cursor:pointer;';
+    left.style.cssText = 'min-width:0;flex:1;display:flex;flex-direction:column;gap:3px;cursor:pointer;';
     left.onclick = () => openConversation(item.cid);
 
+    const titleLine = document.createElement('div');
+    titleLine.style.cssText = 'display:flex;align-items:center;gap:5px;min-width:0;';
+
+    if (item.runPhase === 'running') {
+      const spin = document.createElement('span');
+      spin.className = 'agy-phase-spinner';
+      titleLine.appendChild(spin);
+    } else if (item.runPhase === 'waiting' || item.runPhase === 'done_unread') {
+      const dot = document.createElement('span');
+      dot.className = 'agy-phase-dot';
+      dot.setAttribute('data-phase', item.runPhase);
+      titleLine.appendChild(dot);
+    }
+
     const name = document.createElement('div');
-    name.style.cssText = 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:500;';
+    name.style.cssText = 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:500;flex:1;min-width:0;';
     name.title = item.title;
     name.textContent = (item.isWatched ? '★ ' : '') + item.title;
+    titleLine.appendChild(name);
 
     const meta = document.createElement('div');
-    meta.style.cssText = 'font-size:11px;opacity:0.75;display:flex;gap:8px;';
-    const pctText = item.percent != null ? `${Math.round(item.percent)}%` : '--%';
-    const pctColor = item.percent != null && item.percent >= pluginData.thresholdPercent ? '#f59e0b' : 'inherit';
-    const statusText = item.isCompacting
-      ? '压缩中'
-      : item.percent == null
-        ? '同步中'
-        : !item.isIdle
-          ? '运行中'
+    meta.style.cssText = 'font-size:11px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;';
+
+    const pctSpan = document.createElement('span');
+    pctSpan.textContent = item.percent != null ? `${Math.round(item.percent)}%` : '--%';
+    pctSpan.style.cssText =
+      'font-weight:600;' +
+      (item.percent != null && item.percent >= pluginData.thresholdPercent ? 'color:#f59e0b;' : 'opacity:0.78;');
+    meta.appendChild(pctSpan);
+
+    if (item.runPhase === 'waiting' || item.runPhase === 'done_unread' || item.runPhase === 'running') {
+      const badge = document.createElement('span');
+      badge.className = 'agy-phase-badge';
+      badge.setAttribute('data-phase', item.runPhase);
+      badge.textContent =
+        item.runPhase === 'waiting'
+          ? '待确认'
+          : item.runPhase === 'done_unread'
+            ? '待处理'
+            : '运行中';
+      meta.appendChild(badge);
+    } else {
+      const statusSpan = document.createElement('span');
+      statusSpan.style.opacity = '0.72';
+      statusSpan.textContent = item.isCompacting
+        ? '压缩中'
+        : item.percent == null
+          ? '同步中'
           : item.alreadyCompacted
             ? '已压缩'
             : item.idleSec >= MAX_IDLE_WINDOW_SEC
               ? '已超5分'
               : `${formatSeconds(item.idleSec)} / ${formatSeconds(pluginData.idleTriggerSeconds)}`;
-    meta.innerHTML = `<span style="color:${pctColor};font-weight:600;">${pctText}</span><span>${statusText}</span>`;
+      meta.appendChild(statusSpan);
+    }
 
-    left.append(name, meta);
+    if (item.isCompacting && item.runPhase !== 'idle') {
+      const compSpan = document.createElement('span');
+      compSpan.style.opacity = '0.72';
+      compSpan.textContent = '压缩中';
+      meta.appendChild(compSpan);
+    }
+
+    left.append(titleLine, meta);
 
     const actions = document.createElement('div');
     actions.style.cssText = 'display:flex;align-items:center;gap:4px;flex-shrink:0;';
@@ -981,7 +1159,8 @@
 
   /** 渲染侧栏内的已关注对话、活跃对话与最近日志。 */
   function renderDynamicSection() {
-    const { watchedList, activeList } = collectMonitoredConversations();
+    const { watchedList, activeList, all } = collectMonitoredConversations();
+    updateTriggerStatusIndicator(all);
     const m = window.location.pathname.match(/^\/c\/([^/?#]+)/);
     const currentCid = m ? m[1] : '';
     dynamicContainer.innerHTML = '';
