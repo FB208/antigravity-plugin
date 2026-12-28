@@ -860,14 +860,16 @@
       return row;
     };
 
-    const hotkeyLabel = IS_MAC ? '快捷键 (⌘⌥←/→ · ⌘⌥↑/↓)' : '快捷键 (Ctrl+←/→ · Ctrl+↑/↓)';
+    const hotkeyLabel = IS_MAC
+      ? '⌘⌥←/→ 强度 · ⌘⌥↑/↓ 模型'
+      : 'Ctrl+←/→ 强度 · Ctrl+↑/↓ 模型';
     cfgBox.appendChild(
       makeToggleRow(hotkeyLabel, pluginData.hotkeysEnabled, (v) => {
         pluginData.hotkeysEnabled = v;
       })
     );
     cfgBox.appendChild(
-      makeToggleRow('空闲自动压缩', pluginData.autoCompactEnabled, (v) => {
+      makeToggleRow('空闲自动压缩 (5分钟热缓存内)', pluginData.autoCompactEnabled, (v) => {
         pluginData.autoCompactEnabled = v;
       })
     );
